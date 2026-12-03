@@ -23,7 +23,6 @@ private class Harness
     model.take_operations.each { |batch| document.apply_json(batch) }
     model.take_requests.each { |request| request.undo? ? document.undo : document.redo }
     model.sync(document)
-    view.sync
     driver.refresh
   end
 
@@ -45,8 +44,9 @@ private class Harness
     frame
   end
 
-  def command(command : Garnet::UI::TextCommand, wide = false) : Bool
-    handled = driver.router.text_command(command, wide)
+  # Presses *key* with *modifiers* as a host routes it.
+  def press(key : Garnet::Input::Key, modifiers : Garnet::Input::Modifiers = Garnet::Input::Modifiers::None) : Bool
+    handled = driver.press(key, modifiers)
     frame
     handled
   end
@@ -66,7 +66,7 @@ describe WF::WaveformView do
     harness.driver.router.move(*harness.at(100))
     harness.driver.router.down
     harness.frame
-    harness.driver.router.text_command(Garnet::UI::TextCommand::Escape)
+    harness.driver.router.key(Garnet::UI::KeyStroke.new(:escape))
     harness.driver.router.move(*harness.at(200))
     harness.driver.router.up
     harness.frame
@@ -85,13 +85,13 @@ describe WF::WaveformView do
     harness.driver.pointer_click(*harness.at(50))
     harness.frame
     harness.model.take_seek.should eq(6000)
-    harness.command(Garnet::UI::TextCommand::Right).should be_true
+    harness.press(:right).should be_true
     harness.model.seek_request.should eq(1200)
     harness.model.playhead = 6000
-    harness.command(Garnet::UI::TextCommand::Right).should be_true
+    harness.press(:right).should be_true
     harness.model.seek_request.should eq(2400)
     harness.model.take_seek
-    harness.command(Garnet::UI::TextCommand::End).should be_true
+    harness.press(:end).should be_true
     harness.model.take_seek.should eq(48_000)
     harness.frame
     playhead = harness.node("waveform-playhead").should_not be_nil
@@ -103,27 +103,30 @@ describe WF::WaveformView do
   it "deletes the selection with a key and passes undo to the host" do
     harness = Harness.new
     harness.drag(100, 200)
-    harness.command(Garnet::UI::TextCommand::Delete).should be_true
+    harness.press(:delete).should be_true
     harness.document.render.frames.should eq(36_000)
     harness.model.selection.should be_nil
-    harness.command(Garnet::UI::TextCommand::Undo).should be_true
+    harness.press(:z, Garnet::UI.primary_modifier).should be_true
     harness.document.render.frames.should eq(48_000)
-    harness.command(Garnet::UI::TextCommand::Redo).should be_true
+    harness.press(:z, Garnet::UI.primary_modifier | Garnet::Input::Modifiers::Shift).should be_true
     harness.document.render.frames.should eq(36_000)
-    harness.command(Garnet::UI::TextCommand::Delete).should be_false
+    harness.press(:delete).should be_false
+    # Keys the view doesn't use are left to the application.
+    harness.press(:s, Garnet::UI.primary_modifier).should be_false
+    harness.driver.router.editing_text?.should be_false
     harness.close
   end
 
   it "adds markers and loops by typing, exposes them by id and drags them" do
     harness = Harness.new
     harness.drag(100, 200)
-    harness.driver.type("l").should be_true
+    harness.press(:l).should be_true
     harness.frame
     harness.document.loop.should eq(AE::LoopPoints.new(12_000, 24_000))
     harness.node("waveform-loop-start").should_not be_nil
     harness.node("waveform-loop-end").should_not be_nil
-    harness.command(Garnet::UI::TextCommand::Escape).should be_true
-    harness.driver.type("m").should be_true
+    harness.press(:escape).should be_true
+    harness.press(:m).should be_true
     harness.frame
     id = harness.document.markers.first.id
     harness.document.markers.first.frame.should eq(0)
@@ -152,15 +155,15 @@ describe WF::WaveformView do
 
   it "scrolls with the wheel and zooms around the pointer with the modifier or page keys" do
     harness = Harness.new
-    harness.command(Garnet::UI::TextCommand::PageUp).should be_false # not focused yet
+    harness.press(:page_up).should be_false # not focused yet
     harness.driver.pointer_click(*harness.at(100))
     harness.frame
-    harness.command(Garnet::UI::TextCommand::PageUp).should be_true
+    harness.press(:page_up).should be_true
     harness.model.viewport.frames_per_pixel.should eq(60.0)
     harness.driver.router.wheel(*harness.at(100), 40_f32)
     harness.frame
     harness.model.viewport.start.should be > 0
-    harness.view.zoom_modifier = true
+    harness.driver.router.modifiers = Garnet::UI.primary_modifier
     harness.driver.router.move(*harness.at(100))
     anchor = harness.model.viewport.frame_at(100.0)
     harness.driver.router.wheel(*harness.at(100), -100_f32)

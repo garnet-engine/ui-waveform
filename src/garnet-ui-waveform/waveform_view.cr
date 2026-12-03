@@ -43,27 +43,29 @@ module Garnet::UI::Waveform
   #
   # Drag to select (snapped to zero crossings), click to seek, drag a
   # selection edge, marker or loop point to move it, and use the wheel to
-  # scroll (or zoom while `zoom_modifier?` is set). Zoomed in far enough,
+  # scroll (⌘/Ctrl-wheel zooms); Shift-press extends the selection. Zoomed in far enough,
   # the view switches from min/max/RMS columns to the samples themselves,
   # with a dot per sample at the closest zoom.
   #
   # The view never edits a document. Gestures and keys become model
   # commands, which queue operations for the host
   # (`WaveformModel#take_operations`); the host applies them and calls
-  # `WaveformModel#sync` and `#sync` each frame.
+  # `WaveformModel#sync` each frame. The view rebuilds its overlay nodes
+  # from a `UI::BeforeLayout` hook when the model changed.
   #
-  # Keyboard (when focused): ←/→ move the playhead by ten pixels (shift: a
-  # screen), Home/End jump to the ends, Delete/Backspace delete the
-  # selection, Select All, Escape clears the selection, Page Up/Down zoom,
-  # Undo/Redo are passed to the host, Copy/Cut queue clipboard edits, and
-  # typing `m` adds a marker and `l` loops the selection.
+  # Keyboard (when focused, as a `UI::KeyInputHandler`; other keys reach the
+  # application): ←/→ move the playhead by ten pixels (Shift: a screen),
+  # Home/End jump to the ends, Delete/Backspace delete the selection,
+  # ⌘/Ctrl-A selects all, Escape clears the selection, Page Up/Down zoom,
+  # ⌘/Ctrl-Z, -Shift-Z and -Y are passed to the host, ⌘/Ctrl-C and -X queue
+  # clipboard edits, M adds a marker and L loops the selection.
   #
   # Test ids: `waveform`, `waveform-selection`, `waveform-playhead`,
   # `waveform-loop-start`, `waveform-loop-end`, `waveform-marker:<id>` and
   # `waveform-region:<id>`. Each overlay's accessibility bounds are where
   # it is drawn.
   class WaveformView
-    include TextInputHandler
+    include KeyInputHandler
     alias L = Garnet::Layout
 
     # Width in pixels of the grab handles exposed for markers and loop points.
@@ -73,10 +75,6 @@ module Garnet::UI::Waveform
     getter model : WaveformModel
     getter palette : Palette
     property mode : DisplayMode
-    # Set by the host while Cmd/Ctrl is held: the wheel zooms.
-    property? zoom_modifier : Bool = false
-    # Set by the host while Shift is held: presses extend the selection.
-    property? extend_selection : Bool = false
     # Frequency rows in the spectrogram image.
     getter spectrogram_rows : Int32
 
@@ -92,10 +90,11 @@ module Garnet::UI::Waveform
       @entity = Widgets.panel(Style.new(layout: L::Style.new(grow: 1, min_width: 0, min_height: 0),
         background: @palette.background, clip: true))
       @entity << Interactive.new
-      @entity << TextInputHost.new(self)
+      @entity << KeyInputHost.new(self)
+      @entity << BeforeLayout.new { sync; nil }
       @entity << CursorHint.new(:text)
       @entity << Semantics.new(:slider, "Waveform", test_id: "waveform")
-      @entity << WheelHandler.new { |_x, _y, delta_x, delta_y| wheel(delta_x, delta_y) }
+      @entity << WheelHandler.event { |wheel| wheel(wheel) }
       @entity << ContentPaint.new { |canvas, width, height| paint(canvas, width, height) }
       wire
       sync
@@ -103,26 +102,13 @@ module Garnet::UI::Waveform
 
     # Rebuilds the overlay nodes (selection, playhead, loop points, markers
     # and regions) if the model, size or mode changed since the last call.
-    # Call it once a frame after `WaveformModel#sync`. Returns whether
-    # anything was rebuilt.
+    # The view calls it before each layout and after its own input. Returns
+    # whether anything was rebuilt.
     def sync : Bool
       key = {model.revision, @height, mode}
       return false if key == @synced
       @synced = key
       rebuild_overlays
-      true
-    end
-
-    def insert_text(value : String) : Bool
-      case value
-      when "m"
-        model.add_marker(model.selection.try(&.start) || model.playhead || 0)
-      when "l"
-        return false unless model.loop_selection
-      else
-        return false
-      end
-      sync
       true
     end
 
@@ -156,33 +142,48 @@ module Garnet::UI::Waveform
       true
     end
 
-    def handle_command(command : TextCommand, extend_selection : Bool) : Bool
-      viewport = model.viewport
-      case command
-      when .left?, .right?, .home?, .end?, .document_start?, .document_end?
-        navigate(command, extend_selection)
-      when .backspace?, .delete? then return false unless model.delete_selection
-      when .select_all?          then model.select_all
-      when .undo?                then model.request(WaveformModel::Request::Undo)
-      when .redo?                then model.request(WaveformModel::Request::Redo)
-      when .page_up?             then viewport.zoom(2.0, @pointer_x)
-      when .page_down?           then viewport.zoom(0.5, @pointer_x)
-      when .escape?              then return handle_escape
-      else                            return false
+    def handle_key(stroke : KeyStroke) : Bool
+      return false if stroke.release?
+      handled = stroke.primary? ? command_key(stroke) : plain_key(stroke)
+      sync if handled
+      handled
+    end
+
+    # ⌘/Ctrl shortcuts (copy and cut come through `#copy_selection` and
+    # `#cut_selection`).
+    private def command_key(stroke : KeyStroke) : Bool
+      case stroke.key
+      when .a? then model.select_all
+      when .z? then model.request(stroke.shift? ? WaveformModel::Request::Redo : WaveformModel::Request::Undo)
+      when .y? then model.request(WaveformModel::Request::Redo)
+      else          return false
       end
-      sync
       true
     end
 
-    private def navigate(command : TextCommand, wide : Bool) : Nil
+    private def plain_key(stroke : KeyStroke) : Bool
       viewport = model.viewport
-      if command.left? || command.right?
-        pixels = wide ? viewport.width : 10.0
-        step = {(pixels * viewport.frames_per_pixel).round.to_i, 1}.max
-        seek((model.seek_request || model.playhead || 0) + (command.left? ? -step : step))
-      else
-        seek(command.home? || command.document_start? ? 0 : model.buffer.frames)
+      case stroke.key
+      when .left?, .right?       then step(stroke.key.left?, stroke.shift?)
+      when .home?                then seek(0)
+      when .end?                 then seek(model.buffer.frames)
+      when .backspace?, .delete? then return model.delete_selection
+      when .page_up?             then viewport.zoom(2.0, @pointer_x)
+      when .page_down?           then viewport.zoom(0.5, @pointer_x)
+      when .escape?              then return handle_escape
+      when .m?                   then model.add_marker(model.selection.try(&.start) || model.playhead || 0)
+      when .l?                   then return model.loop_selection
+      else                            return false
       end
+      true
+    end
+
+    # ←/→: ten pixels, or a screen when *wide*.
+    private def step(left : Bool, wide : Bool) : Nil
+      viewport = model.viewport
+      pixels = wide ? viewport.width : 10.0
+      step = {(pixels * viewport.frames_per_pixel).round.to_i, 1}.max
+      seek((model.seek_request || model.playhead || 0) + (left ? -step : step))
     end
 
     # The view-local rectangle `{x, y, width, height}` of the overlay with
@@ -247,8 +248,9 @@ module Garnet::UI::Waveform
       end
     end
 
-    private def wheel(dx : Float32, dy : Float32) : Tuple(Float32, Float32)
-      if zoom_modifier?
+    private def wheel(wheel : Wheel) : Tuple(Float32, Float32)
+      dx, dy = wheel.delta_x, wheel.delta_y
+      if wheel.primary?
         model.viewport.zoom(::Math.exp(-dy * 0.01), @pointer_x)
       else
         model.viewport.scroll((dx.abs > 0 ? dx : dy).to_f64)
@@ -262,7 +264,7 @@ module Garnet::UI::Waveform
       state.on(:pointer_down) do |event|
         point = event.local_position || next
         @pointer_x = point[0].to_f64
-        model.press(@pointer_x, extend_selection?)
+        model.press(@pointer_x, event.shift?)
       end
       state.on(:pointer_move) do |event|
         point = event.local_position || next

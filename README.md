@@ -41,8 +41,10 @@ model.take_requests.each { |request| request.undo? ? document.undo : document.re
 model.take_seek.try { |frame| player.seek(frame) }
 model.playhead = player.playing? ? player.frame : nil
 model.sync(document) # pulls the render, markers, regions and loop if the revision moved
-view.sync            # rebuilds the overlay nodes if the model changed
 ```
+
+The view rebuilds its overlay nodes itself, from a `UI::BeforeLayout`
+hook, when the model changed (`view.sync` does it immediately).
 
 Reactivity is pull-based. `WaveformModel#sync` compares
 `EditDocument#revision` with the last one it saw. `model.revision`
@@ -84,14 +86,15 @@ issuing the next command.
 `WaveformView.new(model, palette:, mode:, spectrogram_rows:)` is one
 focusable panel.
 
-- Drag to select. Shift-drag (set `extend_selection?` while Shift is held)
-  extends the selection.
-- The wheel scrolls. With `zoom_modifier?` set, it zooms around the
-  pointer.
-- Keys: ←/→ move the playhead (with Shift, by a screen); Home/End;
-  Delete/Backspace; Select All; Escape; Page Up/Down zoom; Undo/Redo.
-- Copy and Cut put `{"start", "end", "sample_rate"}` on the clipboard.
-- Typing `m` adds a marker and `l` loops the selection.
+- Drag to select. Shift-drag extends the selection (the modifier comes with
+  the pointer event).
+- The wheel scrolls; ⌘/Ctrl-wheel zooms around the pointer.
+- Keys, as a `UI::KeyInputHandler` while focused: ←/→ move the playhead
+  (with Shift, by a screen); Home/End; Delete/Backspace; ⌘/Ctrl-A; Escape;
+  Page Up/Down zoom; ⌘/Ctrl-Z, -Shift-Z and -Y go to the host as undo and
+  redo requests; M adds a marker and L loops the selection. Other keys
+  reach the application's shortcuts.
+- ⌘/Ctrl-C and -X put `{"start", "end", "sample_rate"}` on the clipboard.
 
 Test ids: `waveform`, `waveform-selection`, `waveform-playhead`,
 `waveform-loop-start`, `waveform-loop-end`, `waveform-marker:<id>` and
