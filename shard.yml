@@ -1,0 +1,13 @@
+name: garnet-ui-waveform
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+description: Waveform and spectrogram editing widget for Garnet UI - zoom, selection, markers, loop region, host-driven playhead, zero-crossing snapping; emits audio-edit operations
+
+dependencies:
+  garnet-ui:
+    github: garnet-engine/ui
+    branch: main
+  garnet-audio-edit:
+    github: garnet-engine/audio-edit
+    branch: main
